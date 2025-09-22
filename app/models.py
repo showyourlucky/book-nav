@@ -5,6 +5,8 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import UserMixin
 from app import db, login_manager
 from config import Config
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 # 定义网站和标签的多对多关系表
 website_tag = db.Table('website_tag',
@@ -21,6 +23,7 @@ class User(UserMixin, db.Model):
     is_admin = db.Column(db.Boolean, default=False)
     is_superadmin = db.Column(db.Boolean, default=False)  # 超级管理员标识
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     websites = db.relationship('Website', backref='creator', lazy='dynamic')
     
     def __repr__(self):
@@ -43,6 +46,7 @@ class InvitationCode(db.Model):
     code = db.Column(db.String(16), index=True, unique=True)
     created_by_id = db.Column(db.Integer, db.ForeignKey('user.id'))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     used_by_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
     used_at = db.Column(db.DateTime, nullable=True)
     is_active = db.Column(db.Boolean, default=True)
@@ -72,6 +76,7 @@ class Category(db.Model):
     order = db.Column(db.Integer, default=0)
     display_limit = db.Column(db.Integer, default=10)  # 首页展示数量限制，默认为10个
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     # 添加父分类关系
     parent_id = db.Column(db.Integer, db.ForeignKey('category.id'), nullable=True)
@@ -115,6 +120,7 @@ class Tag(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(64), index=True, unique=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     def __repr__(self):
         return f'<Tag {self.name}>'
@@ -129,6 +135,7 @@ class Website(db.Model):
     views = db.Column(db.Integer, default=0)
     is_featured = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     sort_order = db.Column(db.Integer, default=0)
     category_id = db.Column(db.Integer, db.ForeignKey('category.id'))
     created_by_id = db.Column(db.Integer, db.ForeignKey('user.id'))
@@ -236,6 +243,7 @@ class Background(db.Model):
     device_type = db.Column(db.String(32))  # 设备类型：pc, mobile, both
     created_by_id = db.Column(db.Integer, db.ForeignKey('user.id'))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     created_by = db.relationship('User', backref='backgrounds')
     
@@ -255,6 +263,7 @@ class OperationLog(db.Model):
     category_name = db.Column(db.String(64), nullable=True)
     details = db.Column(db.Text, nullable=True)  # 存储更多操作细节，JSON格式
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     user = db.relationship('User', backref='operations')
     
@@ -274,9 +283,70 @@ class DeadlinkCheck(db.Model):
     error_message = db.Column(db.Text, nullable=True)  # 详细错误信息
     response_time = db.Column(db.Float, nullable=True)  # 响应时间(秒)
     checked_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     # 关系定义
     website = db.relationship('Website', backref='deadlink_checks')
     
     def __repr__(self):
         return f'<DeadlinkCheck {self.url} - {"Valid" if self.is_valid else "Invalid"}>'
+
+
+# 数据库同步支持
+def setup_database_sync():
+    """设置数据库同步事件监听器"""
+    try:
+        from app.database_sync import sync_after_commit
+        
+        # 需要同步的模型类列表
+        sync_models = [User, Category, Website, Tag, InvitationCode, SiteSettings, 
+                      Background, OperationLog, DeadlinkCheck]
+        
+        # 为每个模型设置事件监听器
+        for model_class in sync_models:
+            # 插入后同步
+            @event.listens_for(model_class, 'after_insert')
+            def after_insert_listener(mapper, connection, target):
+                # 延迟导入避免循环依赖
+                from app.database_sync import sync_after_commit
+                # 使用线程延迟执行，确保事务已提交
+                import threading
+                def delayed_sync():
+                    import time
+                    time.sleep(0.1)  # 短暂延迟确保事务提交
+                    sync_after_commit('INSERT', target, target.id)
+                threading.Thread(target=delayed_sync, daemon=True).start()
+            
+            # 更新后同步
+            @event.listens_for(model_class, 'after_update')
+            def after_update_listener(mapper, connection, target):
+                from app.database_sync import sync_after_commit
+                import threading
+                def delayed_sync():
+                    import time
+                    time.sleep(0.1)
+                    sync_after_commit('UPDATE', target, target.id)
+                threading.Thread(target=delayed_sync, daemon=True).start()
+            
+            # 删除前记录ID（因为删除后无法获取）
+            @event.listens_for(model_class, 'before_delete')
+            def before_delete_listener(mapper, connection, target):
+                # 将ID存储在target上，供after_delete使用
+                target._deleted_id = target.id
+            
+            # 删除后同步
+            @event.listens_for(model_class, 'after_delete')
+            def after_delete_listener(mapper, connection, target):
+                from app.database_sync import sync_after_commit
+                import threading
+                def delayed_sync():
+                    import time
+                    time.sleep(0.1)
+                    deleted_id = getattr(target, '_deleted_id', None)
+                    if deleted_id:
+                        sync_after_commit('DELETE', target, deleted_id)
+                threading.Thread(target=delayed_sync, daemon=True).start()
+                
+    except ImportError:
+        # 如果database_sync模块不存在，跳过同步设置
+        pass

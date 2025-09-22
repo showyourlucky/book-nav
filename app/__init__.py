@@ -6,6 +6,7 @@ from flask_wtf.csrf import CSRFProtect
 from config import Config
 import datetime
 import json
+import logging
 from werkzeug.middleware.proxy_fix import ProxyFix
 import sqlite3
 
@@ -19,16 +20,17 @@ csrf = CSRFProtect()
 login_manager.login_view = 'auth.login'
 login_manager.login_message = '请先登录以访问此页面'
 
+# 全局启动同步管理器
+startup_sync_manager = None
+
+logger = logging.getLogger(__name__)
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
     
-    # 配置SQLAlchemy以支持多线程
-    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
-        'connect_args': {
-            'check_same_thread': False  # 允许SQLite在多线程中使用
-        }
-    }
+    # 动态配置SQLAlchemy引擎选项
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = config_class.get_engine_options()
     
     # 应用 ProxyFix 中间件 (信任直接连接的 Nginx 代理)
     app.wsgi_app = ProxyFix(
@@ -40,7 +42,16 @@ def create_app(config_class=Config):
     login_manager.init_app(app)
     csrf.init_app(app)
     
-    from app.models import User, InvitationCode, Category, Website, SiteSettings, DeadlinkCheck
+    from app.models import User, InvitationCode, Category, Website, SiteSettings, DeadlinkCheck, setup_database_sync
+    
+    # 设置数据库同步
+    setup_database_sync()
+    
+    # 初始化启动同步管理器
+    from app.sync import StartupSyncManager
+    global startup_sync_manager
+    startup_sync_manager = StartupSyncManager()
+    startup_sync_manager.init_app(app)
     
     from app.auth import bp as auth_bp
     app.register_blueprint(auth_bp, url_prefix='/auth')
@@ -81,7 +92,40 @@ def create_app(config_class=Config):
     
     # 数据库和管理员初始化逻辑
     with app.app_context():
+        #建表语句来源: app/models.py 中的模型类定义
         db.create_all()
+        
+        # 执行启动同步检查
+        try:
+            if startup_sync_manager and startup_sync_manager.sync_config.get('startup_sync_enabled', True):
+                logger.info("开始执行启动同步检查...")
+                sync_result = startup_sync_manager.perform_startup_sync()
+                
+                if sync_result['status'] == 'success':
+                    logger.info(f"启动同步完成: {sync_result['message']}")
+                elif sync_result['status'] == 'partial_success':
+                    logger.warning(f"启动同步部分完成: {sync_result['message']}")
+                    for error in sync_result.get('errors', []):
+                        logger.error(f"同步错误: {error}")
+                else:
+                    logger.error(f"启动同步失败: {sync_result['message']}")
+                    
+                    # 根据配置决定失败时的行为
+                    failure_mode = startup_sync_manager.sync_config.get('sync_failure_mode', 'graceful')
+                    if failure_mode == 'strict':
+                        raise RuntimeError(f"启动同步失败，应用停止启动: {sync_result['message']}")
+                    elif failure_mode == 'graceful':
+                        logger.warning("启动同步失败，但应用继续启动（graceful模式）")
+            else:
+                logger.info("启动同步已禁用，跳过同步检查")
+                
+        except Exception as e:
+            logger.error(f"启动同步过程中出现异常: {str(e)}")
+            # 即使同步失败，也要继续启动流程（除非是严格模式）
+            failure_mode = getattr(startup_sync_manager, 'sync_config', {}).get('sync_failure_mode', 'graceful')
+            if failure_mode == 'strict':
+                raise
+        
         # 管理员自动创建（合并邮箱冲突检测和升级逻辑）
         admin = User.query.filter_by(username=app.config['ADMIN_USERNAME']).first()
         admin_by_email = User.query.filter_by(email=app.config['ADMIN_EMAIL']).first()

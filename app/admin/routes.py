@@ -8,6 +8,7 @@ from app import db, csrf
 from app.admin import bp
 from app.admin.forms import CategoryForm, WebsiteForm, InvitationForm, UserEditForm, SiteSettingsForm, DataImportForm, BackgroundForm
 from app.models import Category, Website, InvitationCode, User, SiteSettings, OperationLog, Background, DeadlinkCheck
+from app.database_sync import sync_manager
 from app.main.routes import get_website_icon
 import time
 import json
@@ -846,7 +847,10 @@ from app.admin.forms import DataImportForm
 def data_management():
     """数据管理页面"""
     import_form = DataImportForm()
-    return render_template('admin/data_management.html', title='数据管理', import_form=import_form)
+    # 获取数据库同步状态
+    sync_status = sync_manager.get_sync_status()
+    return render_template('admin/data_management.html', title='数据管理', 
+                         import_form=import_form, sync_status=sync_status)
 
 @bp.route('/export-data')
 @login_required
@@ -2723,4 +2727,114 @@ def clear_deadlink_records():
         return jsonify({
             'success': False,
             'message': f'清空历史检测记录失败: {str(e)}'
+        })
+
+
+# 数据库同步管理路由
+@bp.route('/database-sync-status')
+@login_required
+@superadmin_required
+def database_sync_status():
+    """获取数据库同步状态"""
+    try:
+        status = sync_manager.get_sync_status()
+        connections = sync_manager.test_connections()
+        
+        return jsonify({
+            'success': True,
+            'status': status,
+            'connections': connections
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'获取同步状态失败: {str(e)}'
+        })
+
+@bp.route('/database-sync-all', methods=['POST'])
+@login_required
+@superadmin_required
+def database_sync_all():
+    """同步所有表数据到辅助数据库"""
+    try:
+        if not sync_manager.sync_enabled:
+            return jsonify({
+                'success': False,
+                'message': '数据库同步未启用，请检查配置'
+            })
+        
+        # 异步执行同步任务
+        def sync_task():
+            try:
+                sync_manager.sync_all_tables()
+                current_app.logger.info('数据库全量同步完成')
+            except Exception as e:
+                current_app.logger.error(f'数据库全量同步失败: {str(e)}')
+        
+        threading.Thread(target=sync_task, daemon=True).start()
+        
+        return jsonify({
+            'success': True,
+            'message': '数据同步任务已开始，请稍后查看日志'
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'启动同步任务失败: {str(e)}'
+        })
+
+@bp.route('/database-sync-table', methods=['POST'])
+@login_required
+@superadmin_required
+def database_sync_table():
+    """同步指定表数据到辅助数据库"""
+    try:
+        table_name = request.json.get('table_name')
+        if not table_name:
+            return jsonify({
+                'success': False,
+                'message': '请指定要同步的表名'
+            })
+        
+        if not sync_manager.sync_enabled:
+            return jsonify({
+                'success': False,
+                'message': '数据库同步未启用，请检查配置'
+            })
+        
+        # 异步执行同步任务
+        def sync_task():
+            try:
+                sync_manager.sync_existing_data(table_name)
+                current_app.logger.info(f'表 {table_name} 同步完成')
+            except Exception as e:
+                current_app.logger.error(f'表 {table_name} 同步失败: {str(e)}')
+        
+        threading.Thread(target=sync_task, daemon=True).start()
+        
+        return jsonify({
+            'success': True,
+            'message': f'表 {table_name} 同步任务已开始'
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'启动同步任务失败: {str(e)}'
+        })
+
+@bp.route('/database-test-connections', methods=['POST'])
+@login_required
+@superadmin_required
+def database_test_connections():
+    """测试所有数据库连接"""
+    try:
+        connections = sync_manager.test_connections()
+        return jsonify({
+            'success': True,
+            'connections': connections
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'message': f'测试连接失败: {str(e)}'
         })
